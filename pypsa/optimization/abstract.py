@@ -202,6 +202,95 @@ def _add_security_constraints(
             )
 
 
+def _init_window_state(
+    n: Network,
+    snapshots: Sequence,
+    starting_points: Sequence,
+    consistency_check: bool = True,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Run upfront checks, configure direct API, and store rolling state on `n`."""
+    cycles_max = n.c.stores.static.cycles_max.copy()
+    track_cycles = (cycles_max < np.inf).any()
+    weights = _energy_weightings(n, kwargs.get("multi_investment_periods", False))
+    tracked = (
+        [] if len(starting_points) == 1 else _all_tracked_limits(n, weights, snapshots)
+    )
+    n._rolling_state = {
+        "cycles_max": cycles_max,
+        "weights": weights,
+        "tracked": tracked,
+        "has_tracked_limits": bool(tracked or track_cycles),
+    }
+
+    if consistency_check:
+        n.consistency_check(strict=OPTIMIZE_STRICT_CHECKS)
+
+    solver_name = kwargs.get("solver_name") or options.params.optimize.solver_name
+    if (
+        kwargs.keys().isdisjoint({"io_api", "problem_fn"})
+        and solver_name in available_solvers
+        and Solver.from_name(solver_name).supports(SolverFeature.DIRECT_API)
+    ):
+        kwargs["io_api"] = "direct"
+
+    return kwargs
+
+
+def _update_window_state(
+    n: Network,
+    snapshots: Sequence,
+    start: int,
+    end: int,
+) -> None:
+    """Update storage levels, tracked energy limits, and cycle counts for a window."""
+    state = n._rolling_state
+    if start:
+        prev, first = snapshots[start - 1], snapshots[start : start + 1]
+        eh = n.snapshot_weightings.stores.loc[first].iloc[0]
+        for c, attr, level in _STORAGE_LEVELS:
+            loss = n.c[c]._as_dynamic("standing_loss", first).iloc[0]
+            level_prev = n.c[c].dynamic[level].loc[prev]
+            n.c[c].static[attr] = level_prev * (1 - loss) ** eh
+
+    done, rest = snapshots[:start], snapshots[end:]
+    for name, attr, original, later in state["tracked"]:
+        c = n.c[name]
+        used = _energy(c, state["weights"], done)
+        c.static[attr] = original - used - later.loc[rest].sum()
+
+    # count the cycles of previous windows against `cycles_max`
+    stores = n.c.stores
+    eh = n.snapshot_weightings.stores.loc[done]
+    discharge = stores.dynamic.p_dispatch.loc[done]
+    used = discharge.mul(eh, axis=0).sum() / stores.static.e_nom_opt
+    remaining = state["cycles_max"].sub(used.fillna(0), fill_value=0)
+    stores.static.cycles_max = remaining.clip(lower=0)
+
+
+def _update_dynamic_properties(
+    n: Network,
+    sns: Sequence,
+    starting_point: Any,
+    dynamic_history: dict[Any, dict[str, dict[str, pd.DataFrame]]] | None,
+) -> None:
+    """Update dynamic input properties for the current rolling-horizon window."""
+    if not dynamic_history or starting_point not in dynamic_history:
+        return
+    for component_name, attrs in dynamic_history[starting_point].items():
+        for attr, df in attrs.items():
+            n.c[component_name].dynamic[attr].loc[sns] = df.loc[sns]
+
+
+def _restore_window_state(n: Network) -> None:
+    """Restore original limits from `n._rolling_state` and remove it."""
+    state = n._rolling_state
+    for name, attr, original, _ in state["tracked"]:
+        n.c[name].static[attr] = original
+    n.c.stores.static.cycles_max = state["cycles_max"]
+    del n._rolling_state
+
+
 def _energy_weightings(n: Network, multi_invest: bool) -> pd.Series:
     """Get the snapshot weightings of volume limits, weighted by period years."""
     weights = n.snapshot_weightings[ENERGY_WEIGHTING]
@@ -675,6 +764,7 @@ class OptimizationAbstractMixin(OptimizationAbstractMGAMixin):
         horizon: int = 100,
         overlap: int = 0,
         consistency_check: bool = True,
+        dynamic_history: dict[Any, dict[str, dict[str, pd.DataFrame]]] | None = None,
         **kwargs: Any,
     ) -> Network:
         """Optimizes the network in a rolling horizon fashion.
@@ -707,6 +797,12 @@ class OptimizationAbstractMixin(OptimizationAbstractMGAMixin):
             Whether to run the consistency check once for the whole network
             before the first window. The windows themselves skip it. Defaults
             to True.
+        dynamic_history : dict, optional
+            Optional mapping of window `starting_point` snapshots to nested
+            component/attribute DataFrames used to update dynamic input
+            properties for that window's `sns` horizon, i.e.
+            `{starting_point: {component_name: {attr: DataFrame}}}`.
+            Defaults to None.
         **kwargs:
             Keyword argument used by `linopy.Model.solve`, such as `solver_name`.
             Unless `io_api` or `problem_fn` is given, `io_api="direct"` is used
@@ -722,31 +818,14 @@ class OptimizationAbstractMixin(OptimizationAbstractMGAMixin):
             msg = "overlap must be smaller than horizon"
             raise ValueError(msg)
 
-        if consistency_check:
-            n.consistency_check(strict=OPTIMIZE_STRICT_CHECKS)
-
-        stores = n.c.stores
-        cycles_max = stores.static.cycles_max.copy()
-        track_cycles = (cycles_max < np.inf).any()
-
-        starting_points = range(0, len(snapshots), horizon - overlap)
-        weights = _energy_weightings(n, kwargs.get("multi_investment_periods", False))
-        tracked = (
-            []
-            if len(starting_points) == 1
-            else _all_tracked_limits(n, weights, snapshots)
+        starting_points = snapshots[:: horizon - overlap]
+        kwargs = _init_window_state(
+            n, snapshots, starting_points, consistency_check=consistency_check, **kwargs
         )
 
-        solver_name = kwargs.get("solver_name") or options.params.optimize.solver_name
-        if (
-            kwargs.keys().isdisjoint({"io_api", "problem_fn"})
-            and solver_name in available_solvers
-            and Solver.from_name(solver_name).supports(SolverFeature.DIRECT_API)
-        ):
-            kwargs["io_api"] = "direct"
-
         try:
-            for i, start in enumerate(starting_points):
+            for i, starting_point in enumerate(starting_points):
+                start = snapshots.get_loc(starting_point)
                 end = min(len(snapshots), start + horizon)
                 sns = snapshots[start:end]
                 logger.info(
@@ -757,29 +836,12 @@ class OptimizationAbstractMixin(OptimizationAbstractMGAMixin):
                     len(starting_points),
                 )
 
-                if i:
-                    prev, first = snapshots[start - 1], sns[:1]
-                    eh = n.snapshot_weightings.stores.loc[first].iloc[0]
-                    for c, attr, level in _STORAGE_LEVELS:
-                        loss = n.c[c]._as_dynamic("standing_loss", first).iloc[0]
-                        level_prev = n.c[c].dynamic[level].loc[prev]
-                        n.c[c].static[attr] = level_prev * (1 - loss) ** eh
-                done, rest = snapshots[:start], snapshots[end:]
-                for name, attr, original, later in tracked:
-                    c = n.c[name]
-                    used = _energy(c, weights, done)
-                    c.static[attr] = original - used - later.loc[rest].sum()
-
-                # count the cycles of previous windows against `cycles_max`
-                eh = n.snapshot_weightings.stores.loc[done]
-                discharge = stores.dynamic.p_dispatch.loc[done]
-                used = discharge.mul(eh, axis=0).sum() / stores.static.e_nom_opt
-                remaining = cycles_max.sub(used.fillna(0), fill_value=0)
-                stores.static.cycles_max = remaining.clip(lower=0)
+                _update_window_state(n, snapshots, start, end)
+                _update_dynamic_properties(n, sns, starting_point, dynamic_history)
 
                 status, condition = n.optimize(sns, consistency_check=False, **kwargs)
                 if status != "ok":
-                    if tracked or track_cycles:
+                    if n._rolling_state["has_tracked_limits"]:
                         msg = (
                             f"Optimization of window [{sns[0]}:{sns[-1]}] failed "
                             f"with status {status} and condition {condition}. The "
@@ -792,9 +854,7 @@ class OptimizationAbstractMixin(OptimizationAbstractMGAMixin):
                         condition,
                     )
         finally:
-            for name, attr, original, _ in tracked:
-                n.c[name].static[attr] = original
-            stores.static.cycles_max = cycles_max
+            _restore_window_state(n)
         return n
 
     def optimize_and_run_non_linear_powerflow(
