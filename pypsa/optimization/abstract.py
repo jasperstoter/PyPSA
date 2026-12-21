@@ -25,6 +25,12 @@ from pypsa.consistency import OPTIMIZE_STRICT_CHECKS
 from pypsa.descriptors import nominal_attrs
 from pypsa.optimization.constraints import ENERGY_LIMITS, ENERGY_WEIGHTING
 from pypsa.optimization.mga import OptimizationAbstractMGAMixin
+from pypsa.optimization.update import (
+    _build_cached_template,
+    _can_use_persistent_solver,
+    _solve_cached_solver,
+    _update_cached_template,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -221,6 +227,8 @@ def _init_window_state(
         "weights": weights,
         "tracked": tracked,
         "has_tracked_limits": bool(tracked or track_cycles),
+        "solver_templates": {},
+        "use_persistent_solver": _can_use_persistent_solver(n, kwargs),
     }
 
     if consistency_check:
@@ -235,6 +243,27 @@ def _init_window_state(
         kwargs["io_api"] = "direct"
 
     return kwargs
+
+
+def _persistent_solve(
+    n: Network,
+    sns: Sequence,
+    **kwargs: Any,
+) -> tuple[str, str]:
+    """Solve one rolling-horizon window using a persistent linopy Solver when available."""
+    state = n._rolling_state
+    if state.get("use_persistent_solver", False):
+        templates = state["solver_templates"]
+        key = len(sns)
+        tpl = templates.get(key)
+        if tpl is None:
+            n.optimize.create_model(sns, consistency_check=False)
+            tpl = _build_cached_template(n, sns, **kwargs)
+            templates[key] = tpl
+        else:
+            _update_cached_template(tpl, n, sns)
+        return _solve_cached_solver(tpl, n, sns)
+    return n.optimize(sns, consistency_check=False, **kwargs)
 
 
 def _update_window_state(
@@ -279,12 +308,22 @@ def _update_dynamic_properties(
         return
     for component_name, attrs in dynamic_history[starting_point].items():
         for attr, df in attrs.items():
-            n.c[component_name].dynamic[attr].loc[sns] = df.loc[sns]
+            target = n.c[component_name].dynamic[attr]
+            missing = df.columns.difference(target.columns)
+            if len(missing):
+                static = n.c[component_name].static
+                for col in missing:
+                    target[col] = (
+                        static.loc[col, attr] if attr in static.columns else float("nan")
+                    )
+            target.loc[sns, df.columns] = df.loc[sns]
 
 
 def _restore_window_state(n: Network) -> None:
-    """Restore original limits from `n._rolling_state` and remove it."""
+    """Restore original limits from `n._rolling_state` and close cached solvers."""
     state = n._rolling_state
+    for tpl in state.get("solver_templates", {}).values():
+        tpl.solver.close()
     for name, attr, original, _ in state["tracked"]:
         n.c[name].static[attr] = original
     n.c.stores.static.cycles_max = state["cycles_max"]
@@ -839,7 +878,7 @@ class OptimizationAbstractMixin(OptimizationAbstractMGAMixin):
                 _update_window_state(n, snapshots, start, end)
                 _update_dynamic_properties(n, sns, starting_point, dynamic_history)
 
-                status, condition = n.optimize(sns, consistency_check=False, **kwargs)
+                status, condition = _persistent_solve(n, sns, **kwargs)
                 if status != "ok":
                     if n._rolling_state["has_tracked_limits"]:
                         msg = (

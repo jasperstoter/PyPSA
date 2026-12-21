@@ -413,7 +413,11 @@ def define_spillage_variables(n: Network, sns: Sequence, c_name: str) -> None:
     active = c.da.active.sel(snapshot=sns, name=c.active_assets)
 
     active_aligned, upper_aligned = xr.align(active, upper, join="inner")
-    active = active_aligned.where(upper_aligned > 0, False)
+    if getattr(n, "_rolling_state", None) is not None:
+        active = active_aligned
+        upper_aligned = upper_aligned.clip(min=0)
+    else:
+        active = active_aligned.where(upper_aligned > 0, False)
 
     n.model.add_variables(
         0,
