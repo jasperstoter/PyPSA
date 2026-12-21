@@ -208,7 +208,7 @@ def _add_security_constraints(
             )
 
 
-def _init_window_state(
+def init_window_state(
     n: Network,
     snapshots: Sequence,
     starting_points: Sequence,
@@ -245,7 +245,7 @@ def _init_window_state(
     return kwargs
 
 
-def _persistent_solve(
+def persistent_solve(
     n: Network,
     sns: Sequence,
     **kwargs: Any,
@@ -266,7 +266,7 @@ def _persistent_solve(
     return n.optimize(sns, consistency_check=False, **kwargs)
 
 
-def _update_window_state(
+def update_window_state(
     n: Network,
     snapshots: Sequence,
     start: int,
@@ -297,7 +297,7 @@ def _update_window_state(
     stores.static.cycles_max = remaining.clip(lower=0)
 
 
-def _update_dynamic_properties(
+def update_dynamic_properties(
     n: Network,
     sns: Sequence,
     starting_point: Any,
@@ -319,7 +319,7 @@ def _update_dynamic_properties(
             target.loc[sns, df.columns] = df.loc[sns]
 
 
-def _restore_window_state(n: Network) -> None:
+def restore_window_state(n: Network) -> None:
     """Restore original limits from `n._rolling_state` and close cached solvers."""
     state = n._rolling_state
     for tpl in state.get("solver_templates", {}).values():
@@ -858,7 +858,7 @@ class OptimizationAbstractMixin(OptimizationAbstractMGAMixin):
             raise ValueError(msg)
 
         starting_points = snapshots[:: horizon - overlap]
-        kwargs = _init_window_state(
+        kwargs = init_window_state(
             n, snapshots, starting_points, consistency_check=consistency_check, **kwargs
         )
 
@@ -875,10 +875,10 @@ class OptimizationAbstractMixin(OptimizationAbstractMGAMixin):
                     len(starting_points),
                 )
 
-                _update_window_state(n, snapshots, start, end)
-                _update_dynamic_properties(n, sns, starting_point, dynamic_history)
+                update_window_state(n, snapshots, start, end)
+                update_dynamic_properties(n, sns, starting_point, dynamic_history)
 
-                status, condition = _persistent_solve(n, sns, **kwargs)
+                status, condition = persistent_solve(n, sns, **kwargs)
                 if status != "ok":
                     if n._rolling_state["has_tracked_limits"]:
                         msg = (
@@ -893,7 +893,7 @@ class OptimizationAbstractMixin(OptimizationAbstractMGAMixin):
                         condition,
                     )
         finally:
-            _restore_window_state(n)
+            restore_window_state(n)
         return n
 
     def optimize_and_run_non_linear_powerflow(
